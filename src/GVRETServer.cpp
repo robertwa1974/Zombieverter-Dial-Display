@@ -1,67 +1,107 @@
 // ============================================================================
-// GVRETServer.cpp
+// GVRETServer.cpp — GVRET network server for SavvyCAN (see GVRETServer.h)
 // ============================================================================
 
 #include "GVRETServer.h"
 #include "Config.h"
+#include <string.h>
+
+// GVRET command bytes (SavvyCAN gvretserial.cpp)
+#define GV_START            0xF1
+#define GV_FRAME            0x00
+#define GV_TIME_SYNC        0x01
+#define GV_SET_DIG_OUT      0x04
+#define GV_SETUP_CANBUS     0x05
+#define GV_GET_CANBUS       0x06
+#define GV_GET_DEVINFO      0x07
+#define GV_SET_SWCAN        0x08
+#define GV_KEEPALIVE        0x09
+#define GV_SET_SYSTYPE      0x0A
+#define GV_GET_NUMBUSES     0x0C
+#define GV_GET_EXTBUSES     0x0D
+#define GV_SET_EXTBUSES     0x0E
+#define GV_FD_FRAME         0x14
+#define GV_GET_FD           0x16
+
+#define GV_BUILD_NUM        333     // GVRET build that supports time sync
+
+static inline void put32(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t)(v);
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
 
 // ---------------------------------------------------------------------------
-// begin / stop
+// begin / stop — post a request; update() does the work on the network task
 // ---------------------------------------------------------------------------
-void GVRETServer::begin() {
+void GVRETServer::begin() { _wantRunning = true; }
+void GVRETServer::stop()  { _wantRunning = false; }
+
+void GVRETServer::_start() {
     _server.begin();
     _server.setNoDelay(true);
-    _running = true;
-    _bufLen  = 0;
-    Serial.printf("[GVRET] TCP server listening on port %d\n", GVRET_PORT);
+    portENTER_CRITICAL(&_mux);
+    _head = _tail = 0;
+    portEXIT_CRITICAL(&_mux);
+    _dropped      = 0;
+    _lastAnnounce = 0;
+    _running      = true;
+    Serial.printf("[GVRET] TCP :%d (SavvyCAN), UDP announce :%d, TX %s\n",
+                  GVRET_PORT, GVRET_UDP_PORT, GVRET_ALLOW_TX ? "enabled" : "disabled");
 }
 
-void GVRETServer::stop() {
+void GVRETServer::_stop() {
+    _clientCount = 0;   // pushFrame stops queueing first
     for (int i = 0; i < GVRET_MAX_CLIENTS; i++) {
         if (_clients[i].connected()) _clients[i].stop();
+        _parsers[i]  = Parser();
+        _slotUsed[i] = false;
     }
     _server.end();
-    _running     = false;
-    _clientCount = 0;
-    _bufLen      = 0;
-    Serial.println("[GVRET] TCP server stopped");
+    _udp.stop();
+    _running = false;
+    Serial.println("[GVRET] Server stopped");
 }
 
 // ---------------------------------------------------------------------------
-// update — call every loop()
+// update — networkTask (core 0) only
 // ---------------------------------------------------------------------------
 void GVRETServer::update() {
+    if (_wantRunning && !_running) _start();
+    if (!_wantRunning && _running) _stop();
     if (!_running) return;
-    
-    // First, clean up any dead connections
-    for (int i = 0; i < GVRET_MAX_CLIENTS; i++) {
-        if (_clients[i] && !_clients[i].connected()) {
-            Serial.printf("[GVRET] Client %d disconnected (cleanup)\n", i);
-            _clients[i].stop();
-            if (_clientCount > 0) _clientCount--;
-        }
-    }
-    
-    _acceptClients();
-    
-    for (int i = 0; i < GVRET_MAX_CLIENTS; i++) {
-        if (_clients[i].connected() && _clients[i].available()) {
-            _processClientInput(i);
-        }
-    }
-    
-    if (millis() - _lastFlush >= GVRET_FLUSH_MS) {
-        _flushFrameBuffer();
-        _lastFlush = millis();
-    }
-}
 
-// ---------------------------------------------------------------------------
-// pushFrame — called from main loop when a CAN frame is received
-// ---------------------------------------------------------------------------
-void GVRETServer::pushFrame(uint32_t id, bool extended, const uint8_t* data, uint8_t dlc) {
-    if (!_running) return;
-    _appendFrame(id, extended, data, dlc);
+    // Drop dead connections
+    int live = 0;
+    for (int i = 0; i < GVRET_MAX_CLIENTS; i++) {
+        if (_clients[i].connected()) { live++; continue; }
+        if (_slotUsed[i]) {
+            _slotUsed[i] = false;
+            _clients[i].stop();
+            Serial.printf("[GVRET] Client %d disconnected\n", i);
+        }
+    }
+    _clientCount = live;
+
+    _acceptClients();
+
+    // Parse inbound commands
+    for (int i = 0; i < GVRET_MAX_CLIENTS; i++) {
+        while (_clients[i].connected() && _clients[i].available() > 0) {
+            int b = _clients[i].read();
+            if (b < 0) break;
+            _handleByte(i, (uint8_t)b);
+        }
+    }
+
+    uint32_t now = millis();
+    if (now - _lastAnnounce >= GVRET_ANNOUNCE_MS) {
+        _lastAnnounce = now;
+        _announce();
+    }
+
+    _drainRing();
 }
 
 // ---------------------------------------------------------------------------
@@ -70,299 +110,253 @@ void GVRETServer::pushFrame(uint32_t id, bool extended, const uint8_t* data, uin
 void GVRETServer::_acceptClients() {
     if (!_server.hasClient()) return;
 
-    // Find a free slot
     for (int i = 0; i < GVRET_MAX_CLIENTS; i++) {
         if (!_clients[i].connected()) {
             _clients[i] = _server.available();
             _clients[i].setNoDelay(true);
-            _clientCount++;
+            _parsers[i] = Parser();
+            _slotUsed[i] = true;
+            _clientCount = _clientCount + 1;
             Serial.printf("[GVRET] Client %d connected from %s\n",
                           i, _clients[i].remoteIP().toString().c_str());
             return;
         }
     }
 
-    // No free slot — reject
     WiFiClient rejected = _server.available();
     rejected.stop();
     Serial.println("[GVRET] Max clients reached — connection rejected");
 }
 
 // ---------------------------------------------------------------------------
-// _processClientInput — read and handle incoming GVRET commands
-// Maintains per-client parse state using a simple static approach:
-// GVRET is low-bandwidth on the command side so we read byte-by-byte here.
+// _announce — UDP broadcast so SavvyCAN lists this device (payload ignored)
 // ---------------------------------------------------------------------------
-void GVRETServer::_processClientInput(int idx) {
-    WiFiClient& client = _clients[idx];
+void GVRETServer::_announce() {
+    static const char ident[] = "ZombieVerter-Display";
+    wifi_mode_t mode = WiFi.getMode();
 
-    // Static per-client parse state
-    static uint8_t  state[GVRET_MAX_CLIENTS]       = {};  // 0=idle, 1=got_F1, 2+=collecting
-    static uint8_t  cmdByte[GVRET_MAX_CLIENTS]      = {};
-    static uint8_t  payload[GVRET_MAX_CLIENTS][16]  = {};
-    static int      payloadIdx[GVRET_MAX_CLIENTS]   = {};
-    static int      payloadLen[GVRET_MAX_CLIENTS]   = {};
-
-    // Check if client disconnected
-    if (!client.connected()) {
-        state[idx] = 0;
-        Serial.printf("[GVRET] Client %d disconnected\n", idx);
-        return;
+    if (mode & WIFI_AP) {
+        _udp.beginPacket(WiFi.softAPBroadcastIP(), GVRET_UDP_PORT);
+        _udp.write((const uint8_t*)ident, sizeof(ident) - 1);
+        _udp.endPacket();
     }
-
-    while (client.available()) {
-        uint8_t b = client.read();
-
-        switch (state[idx]) {
-            case 0: // idle — wait for 0xF1
-                if (b == GVRET_FRAME_START) state[idx] = 1;
-                break;
-
-            case 1: // got 0xF1 — next byte is command
-                cmdByte[idx]    = b;
-                payloadIdx[idx] = 0;
-
-                // Determine expected payload length for each command
-                switch (b) {
-                    case GVRET_CMD_BINARY_MODE:   payloadLen[idx] = 0; break;
-                    case GVRET_CMD_GET_INFO:       payloadLen[idx] = 0; break;
-                    case GVRET_CMD_GET_EXT_BUSES:  payloadLen[idx] = 0; break;
-                    case GVRET_CMD_GET_DEV_INFO:   payloadLen[idx] = 0; break;
-                    case GVRET_CMD_BUS_ENABLE:     payloadLen[idx] = 0; break;
-                    case GVRET_CMD_BUS_DISABLE:    payloadLen[idx] = 0; break;
-                    case GVRET_CMD_GET_NUM_BUSES:  payloadLen[idx] = 0; break;
-                    case GVRET_CMD_TRANSMIT:       payloadLen[idx] = 14; break;
-                    default:                       payloadLen[idx] = 0; break;
-                }
-
-                if (payloadLen[idx] == 0) {
-                    _handleCommand(idx, cmdByte[idx], nullptr, 0);
-                    state[idx] = 0;
-                } else {
-                    state[idx] = 2;
-                }
-                break;
-
-            case 2: // collecting payload bytes
-                if (payloadIdx[idx] < 16) {
-                    payload[idx][payloadIdx[idx]++] = b;
-                }
-                if (payloadIdx[idx] >= payloadLen[idx]) {
-                    _handleCommand(idx, cmdByte[idx], payload[idx], payloadLen[idx]);
-                    state[idx] = 0;
-                }
-                break;
-        }
+    if ((mode & WIFI_STA) && WiFi.status() == WL_CONNECTED) {
+        _udp.beginPacket(WiFi.broadcastIP(), GVRET_UDP_PORT);
+        _udp.write((const uint8_t*)ident, sizeof(ident) - 1);
+        _udp.endPacket();
     }
 }
 
 // ---------------------------------------------------------------------------
-// _handleCommand — respond to SavvyCAN commands
+// Inbound parser — one byte at a time, per client
 // ---------------------------------------------------------------------------
-void GVRETServer::_handleCommand(int clientIdx, uint8_t cmd,
-                                  const uint8_t* payload, int payloadLen) {
+void GVRETServer::_handleByte(int idx, uint8_t b) {
+    Parser& p = _parsers[idx];
+    switch (p.state) {
+        case RX_IDLE:
+            if (b == GV_START) p.state = RX_CMD;   // E7 binary-mode bytes land here too
+            break;
+        case RX_CMD:
+            _dispatch(idx, b);
+            break;
+        case RX_SKIP:
+            if (--p.skip <= 0) p.state = RX_IDLE;
+            break;
+        case RX_FRAME:
+            _frameByte(idx, b);
+            break;
+    }
+}
+
+void GVRETServer::_dispatch(int idx, uint8_t cmd) {
+    Parser& p = _parsers[idx];
+    p.state = RX_IDLE;
+
     switch (cmd) {
-
-        case GVRET_CMD_BINARY_MODE:
-            // Echo back to confirm binary mode
-            _sendResponse(clientIdx, GVRET_CMD_BINARY_MODE, nullptr, 0);
-            Serial.printf("[GVRET] Client %d: binary mode\n", clientIdx);
+        case GV_FRAME:
+        case GV_FD_FRAME:
+            p.state = RX_FRAME;
+            p.cmd   = cmd;
+            p.step  = 0;
+            p.id    = 0;
             break;
 
-        case GVRET_CMD_GET_INFO: {
-            // 0x01 = time sync / keepalive ping.
-            // SavvyCAN uses this to calibrate its time base AND as a keepalive.
-            // CRITICAL: respond immediately — SavvyCAN times out after ~60s without response.
-            uint32_t ts = (uint32_t)micros();
-            uint8_t resp[4];
-            resp[0] = (ts)       & 0xFF;
-            resp[1] = (ts >>  8) & 0xFF;
-            resp[2] = (ts >> 16) & 0xFF;
-            resp[3] = (ts >> 24) & 0xFF;
-            _sendResponse(clientIdx, GVRET_CMD_GET_INFO, resp, 4);
-            // Flush TCP buffer immediately to ensure fast response
-            _clients[clientIdx].flush();
+        case GV_TIME_SYNC: {
+            uint8_t r[6] = { GV_START, GV_TIME_SYNC };
+            put32(r + 2, micros());
+            _reply(idx, r, sizeof(r));
             break;
         }
 
-        case GVRET_CMD_GET_NUM_BUSES: {
-            // 0x0C = get number of actually implemented buses.
-            // Response: 0xF1 0x0C + uint8 count (1 = one CAN bus)
-            // SavvyCAN logs "Got num buses reply, Get number of buses = N"
-            uint8_t resp[1] = { 1 };
-            _sendResponse(clientIdx, GVRET_CMD_GET_NUM_BUSES, resp, 1);
-            Serial.printf("[GVRET] Client %d: get num buses -> 1\n", clientIdx);
+        case GV_GET_CANBUS: {
+            // en byte: bit0 = enabled, high nibble = listen-only
+            uint8_t r[12] = { GV_START, GV_GET_CANBUS };
+            r[2] = GVRET_ALLOW_TX ? 0x01 : 0x11;
+            put32(r + 3, CAN_BAUDRATE);
+            r[7] = 0x00;                 // CAN1 absent
+            put32(r + 8, 0);
+            _reply(idx, r, sizeof(r));
+            Serial.printf("[GVRET] Client %d: bus params sent — Connected\n", idx);
             break;
         }
 
-        case GVRET_CMD_GET_DEV_INFO: {
-            // 0x07 = get device info. SavvyCAN parses:
-            //   uint32 build_number
-            //   uint32 can0_baud
-            //   uint32 can1_baud  (0 = not present)
-            //   uint8  single_wire_support
-            // Total: 13 bytes
-            uint8_t resp[13] = {};
-            uint32_t build = 333;        // pretend to be build 333 — well-known working version
-            uint32_t baud0 = 500000;     // CAN0 = 500kbps
-            uint32_t baud1 = 0;          // no second bus
-            resp[0]  = (build)       & 0xFF;
-            resp[1]  = (build >>  8) & 0xFF;
-            resp[2]  = (build >> 16) & 0xFF;
-            resp[3]  = (build >> 24) & 0xFF;
-            resp[4]  = (baud0)       & 0xFF;
-            resp[5]  = (baud0 >>  8) & 0xFF;
-            resp[6]  = (baud0 >> 16) & 0xFF;
-            resp[7]  = (baud0 >> 24) & 0xFF;
-            resp[8]  = (baud1)       & 0xFF;
-            resp[9]  = (baud1 >>  8) & 0xFF;
-            resp[10] = (baud1 >> 16) & 0xFF;
-            resp[11] = (baud1 >> 24) & 0xFF;
-            resp[12] = 0;                // no single-wire CAN
-            _sendResponse(clientIdx, GVRET_CMD_GET_DEV_INFO, resp, 13);
-            Serial.printf("[GVRET] Client %d: get device info\n", clientIdx);
+        case GV_GET_DEVINFO: {
+            uint8_t r[8] = { GV_START, GV_GET_DEVINFO,
+                             (uint8_t)(GV_BUILD_NUM & 0xFF), (uint8_t)(GV_BUILD_NUM >> 8),
+                             0x00,   // eeprom version
+                             0x00,   // file type
+                             0x00,   // auto-log
+                             0x00 }; // single-wire CAN
+            _reply(idx, r, sizeof(r));
             break;
         }
 
-        case GVRET_CMD_GET_EXT_BUSES: {
-            // 0x06 = get extended bus info (SWCAN, LIN buses).
-            // Response: 0xF1 0x06 + uint32 swcan_baud + uint32 lin1_baud + uint32 lin2_baud
-            // All zero = not present.
-            uint8_t resp[12] = {};
-            _sendResponse(clientIdx, GVRET_CMD_GET_EXT_BUSES, resp, 12);
+        case GV_KEEPALIVE: {
+            static const uint8_t r[4] = { GV_START, GV_KEEPALIVE, 0xDE, 0xAD };
+            _reply(idx, r, sizeof(r));
             break;
         }
 
-        case GVRET_CMD_BUS_ENABLE:
-            // 0x09 = comm validation / bus enable.
-            // THIS is what SavvyCAN waits for to set status = Connected.
-            // Must echo back promptly.
-            _sendResponse(clientIdx, GVRET_CMD_BUS_ENABLE, nullptr, 0);
-            Serial.printf("[GVRET] Client %d: bus enable — now Connected\n", clientIdx);
+        case GV_GET_NUMBUSES: {
+            uint8_t r[3] = { GV_START, GV_GET_NUMBUSES, 1 };
+            _reply(idx, r, sizeof(r));
             break;
+        }
 
-        case GVRET_CMD_BUS_DISABLE:
-            _sendResponse(clientIdx, GVRET_CMD_BUS_DISABLE, nullptr, 0);
-            Serial.printf("[GVRET] Client %d: bus disable\n", clientIdx);
+        case GV_GET_EXTBUSES: {
+            uint8_t r[17] = { GV_START, GV_GET_EXTBUSES };   // 15 x 0: no SWCAN / LIN
+            _reply(idx, r, sizeof(r));
             break;
+        }
 
-        case GVRET_CMD_TRANSMIT:
-            // SavvyCAN wants to transmit a frame onto the bus
-            // payload: id(4) + dlc_bus(1) + data(8) + checksum(1)
-            if (payloadLen >= 5) {
-                uint32_t id;
-                memcpy(&id, payload, 4);
-                uint8_t dlc = payload[4] & 0x0F;
-                bool    ext = (id & 0x80000000) != 0;
-                id &= 0x1FFFFFFF;  // strip extended flag
+        // Settings we can't change: consume the payload so we stay in sync
+        case GV_SET_DIG_OUT:  p.state = RX_SKIP; p.skip = 2;  break;
+        case GV_SETUP_CANBUS: p.state = RX_SKIP; p.skip = 9;  break;
+        case GV_SET_SWCAN:    p.state = RX_SKIP; p.skip = 1;  break;
+        case GV_SET_SYSTYPE:  p.state = RX_SKIP; p.skip = 1;  break;
+        case GV_SET_EXTBUSES: p.state = RX_SKIP; p.skip = 13; break;
 
-                twai_message_t msg;
-                msg.identifier         = id;
-                msg.extd               = ext ? 1 : 0;
-                msg.rtr                = 0;
-                msg.data_length_code   = dlc > 8 ? 8 : dlc;
-                for (int i = 0; i < msg.data_length_code; i++) {
-                    msg.data[i] = (i + 5 < payloadLen) ? payload[i + 5] : 0;
-                }
-                if (twai_transmit(&msg, pdMS_TO_TICKS(5)) == ESP_OK) {
-                    Serial.printf("[GVRET] Client %d: TX 0x%03X dlc=%d\n",
-                                  clientIdx, id, dlc);
-                } else {
-                    Serial.printf("[GVRET] Client %d: TX 0x%03X failed\n",
-                                  clientIdx, id);
-                }
-            }
-            break;
-
-        default:
-            // Unknown command — ignore silently
+        case GV_GET_FD:       // no reply: SavvyCAN treats us as classic CAN only
+        default:              // unknown: wait for the next F1
             break;
     }
 }
 
-// ---------------------------------------------------------------------------
-// _sendResponse — send 0xF1 + cmd + data to one client
-// ---------------------------------------------------------------------------
-void GVRETServer::_sendResponse(int clientIdx, uint8_t cmd,
-                                 const uint8_t* data, int len) {
-    if (!_clients[clientIdx].connected()) return;
-    uint8_t hdr[2] = { GVRET_FRAME_START, cmd };
-    _clients[clientIdx].write(hdr, 2);
-    if (data && len > 0) {
-        _clients[clientIdx].write(data, len);
-    }
-}
+// Outbound frame from SavvyCAN: id[4] bus[1] len[1] data[len] trailing[1]
+void GVRETServer::_frameByte(int idx, uint8_t b) {
+    Parser& p = _parsers[idx];
 
-// ---------------------------------------------------------------------------
-// _appendFrame — encode a CAN frame into the outgoing buffer
-//
-// Frame wire format (14 bytes for DLC=8):
-//   [0]    0xF1          frame start
-//   [1]    0x00          command: incoming frame
-//   [2-5]  micros()      timestamp little-endian uint32
-//   [6-9]  can_id        little-endian uint32, bit31 set if extended
-//   [10]   (bus<<4)|dlc  upper nibble = bus (0), lower nibble = dlc
-//   [11..] data          DLC bytes
-//   [last] 0x00          checksum (unused)
-// ---------------------------------------------------------------------------
-void GVRETServer::_appendFrame(uint32_t id, bool extended,
-                                const uint8_t* data, uint8_t dlc) {
-    if (dlc > 8) dlc = 8;
-    int frameSize = 11 + dlc + 1;  // header(2) + ts(4) + id(4) + dlc_bus(1) + data + crc(1)
-
-    if (_bufLen + frameSize > GVRET_FRAME_BUF_SZ) {
-        // Buffer full — flush now before appending
-        _flushFrameBuffer();
-    }
-
-    uint32_t ts = (uint32_t)micros();
-    uint32_t wireId = id;
-    if (extended) wireId |= 0x80000000;
-
-    uint8_t* p = _frameBuf + _bufLen;
-    *p++ = GVRET_FRAME_START;
-    *p++ = GVRET_CMD_FRAME;
-    // Timestamp little-endian
-    *p++ = (ts)       & 0xFF;
-    *p++ = (ts >>  8) & 0xFF;
-    *p++ = (ts >> 16) & 0xFF;
-    *p++ = (ts >> 24) & 0xFF;
-    // CAN ID little-endian
-    *p++ = (wireId)       & 0xFF;
-    *p++ = (wireId >>  8) & 0xFF;
-    *p++ = (wireId >> 16) & 0xFF;
-    *p++ = (wireId >> 24) & 0xFF;
-    // DLC + bus number: upper nibble = bus (0), lower nibble = dlc
-    // Bus 0: (0 << 4) | dlc = dlc
-    *p++ = (uint8_t)((0 << 4) | (dlc & 0x0F));
-    // Data
-    for (int i = 0; i < dlc; i++) *p++ = data[i];
-    // Checksum placeholder
-    *p++ = 0x00;
-
-    _bufLen += frameSize;
-}
-
-// ---------------------------------------------------------------------------
-// _flushFrameBuffer — send buffered frames to all connected clients
-// ---------------------------------------------------------------------------
-void GVRETServer::_flushFrameBuffer() {
-    // Recount live clients on every flush — avoids counter drift bugs
-    int liveCount = 0;
-    for (int i = 0; i < GVRET_MAX_CLIENTS; i++) {
-        if (_clients[i].connected()) liveCount++;
-    }
-    _clientCount = liveCount;
-
-    if (_bufLen == 0 || _clientCount == 0) {
-        _bufLen = 0;
+    if (p.step < 4) {
+        p.id |= (uint32_t)b << (8 * p.step);
+    } else if (p.step == 4) {
+        p.bus = b;
+    } else if (p.step == 5) {
+        if (p.cmd == GV_FRAME) {
+            p.len = b & 0x0F;
+            if (p.len > 8) { p.state = RX_IDLE; return; }    // not a valid classic frame
+        } else {
+            p.len = b & 0x7F;
+            if (p.len > 64) { p.state = RX_IDLE; return; }
+        }
+    } else if (p.step < 6 + p.len) {
+        int i = p.step - 6;
+        if (i < 8) p.data[i] = b;
+    } else {
+        // trailing byte — frame complete
+        p.state = RX_IDLE;
+        if (p.cmd == GV_FRAME) _transmit(p);
         return;
     }
+    p.step++;
+}
 
-    for (int i = 0; i < GVRET_MAX_CLIENTS; i++) {
-        if (_clients[i].connected()) {
-            _clients[i].write(_frameBuf, _bufLen);
+void GVRETServer::_transmit(const Parser& p) {
+#if GVRET_ALLOW_TX
+    if (p.bus != 0) return;                  // only CAN0 exists
+
+    twai_message_t msg = {};
+    bool ext = (p.id & 0x80000000UL) != 0;
+    msg.identifier       = p.id & (ext ? 0x1FFFFFFFUL : 0x7FFUL);
+    msg.extd             = ext ? 1 : 0;
+    msg.data_length_code = p.len;
+    memcpy(msg.data, p.data, p.len);
+
+    // Non-blocking: never stall the network task on a full TX queue
+    esp_err_t rc = twai_transmit(&msg, 0);
+    #if DEBUG_SERIAL
+    Serial.printf("[GVRET] TX 0x%03lX dlc=%u %s\n", (unsigned long)msg.identifier,
+                  p.len, rc == ESP_OK ? "ok" : esp_err_to_name(rc));
+    #else
+    (void)rc;
+    #endif
+#else
+    (void)p;
+#endif
+}
+
+void GVRETServer::_reply(int idx, const uint8_t* buf, size_t len) {
+    if (_clients[idx].connected()) _clients[idx].write(buf, len);
+}
+
+// ---------------------------------------------------------------------------
+// pushFrame — any task (called from loop() on core 1)
+// ---------------------------------------------------------------------------
+void GVRETServer::pushFrame(uint32_t id, bool extended, const uint8_t* data, uint8_t dlc) {
+    if (!_running || _clientCount == 0) return;
+    if (dlc > 8) dlc = 8;
+
+    portENTER_CRITICAL(&_mux);
+    int next = (_head + 1) % GVRET_RING_SIZE;
+    if (next != _tail) {
+        QFrame& f = _ring[_head];
+        f.id  = id;
+        f.ts  = (uint32_t)micros();
+        f.dlc = dlc;
+        f.ext = extended ? 1 : 0;
+        memcpy(f.data, data, dlc);
+        _head = next;
+    } else {
+        _dropped = _dropped + 1;
+    }
+    portEXIT_CRITICAL(&_mux);
+}
+
+// ---------------------------------------------------------------------------
+// _drainRing — encode queued frames and send to every client (core 0 only)
+// ---------------------------------------------------------------------------
+void GVRETServer::_drainRing() {
+    static const size_t MAX_FRAME = 2 + 4 + 4 + 1 + 8 + 1;   // 20 bytes
+    static uint8_t out[512];   // static: keep it off the 4 KB networkTask stack
+
+    for (;;) {
+        size_t n = 0;
+
+        portENTER_CRITICAL(&_mux);
+        while (_tail != _head && n + MAX_FRAME <= sizeof(out)) {
+            const QFrame& f = _ring[_tail];
+            uint32_t wireId = f.ext ? (f.id | 0x80000000UL) : f.id;
+            out[n++] = GV_START;
+            out[n++] = GV_FRAME;
+            put32(out + n, f.ts);   n += 4;
+            put32(out + n, wireId); n += 4;
+            out[n++] = f.dlc & 0x0F;                 // bus 0 in high nibble
+            memcpy(out + n, f.data, f.dlc); n += f.dlc;
+            out[n++] = 0x00;
+            _tail = (_tail + 1) % GVRET_RING_SIZE;
+        }
+        portEXIT_CRITICAL(&_mux);
+
+        if (n == 0) break;
+        for (int i = 0; i < GVRET_MAX_CLIENTS; i++) {
+            if (_clients[i].connected()) _clients[i].write(out, n);
         }
     }
-    _bufLen = 0;
+
+    uint32_t dropped = _dropped;
+    if (dropped) {
+        _dropped = 0;
+        #if DEBUG_SERIAL
+        Serial.printf("[GVRET] %lu frames dropped (ring full)\n", (unsigned long)dropped);
+        #endif
+    }
 }

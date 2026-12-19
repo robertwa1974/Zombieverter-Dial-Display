@@ -1,57 +1,65 @@
 #pragma once
 // ============================================================================
 // GVRETServer.h
-// GVRET-compatible TCP server on port 23 — makes M5Dial appear as a SavvyCAN
-// network connection device.
+// GVRET-compatible network server — makes the M5Dial appear as a SavvyCAN
+// "Network Connection (GVRET)" device.
 //
-// GVRET binary protocol (from collin80/M2RET CommProtocol.txt):
+// Wire protocol checked against SavvyCAN's own source
+// (connections/gvretserial.cpp, connections/connectionwindow.cpp):
 //
-//   All binary commands start with 0xF1, followed by a command byte.
-//   SavvyCAN sends 0xF1 0xE7 on connect to request binary mode.
+//   Discovery: SavvyCAN listens on UDP 17222 and lists the sender IP of any
+//     datagram it hears there. We broadcast a short ident once a second.
 //
-//   INCOMING CAN FRAME (device → SavvyCAN):
-//     [0]    0xF1        frame start
-//     [1]    0x00        command: CAN frame
-//     [2-5]  timestamp   microseconds, little-endian uint32
-//     [6-9]  can_id      little-endian uint32 (bit 31 set = extended frame)
-//     [10]   dlc_bus     bits 0-3: data length, bits 4-7: bus number (0)
-//     [11..] data        0-8 bytes
-//     [last] 0x00        checksum placeholder (unused, always 0)
+//   TCP :23. On connect SavvyCAN sends, in one burst:
+//     E7 E7  F1 0C  F1 06  F1 07  F1 16  F1 01  F1 09
+//   then F1 09 every 250 ms. If 10 of those (2.5 s) go unanswered it drops
+//   the link. It only goes "Connected" after our reply to F1 06.
 //
-//   KEY COMMANDS (SavvyCAN → device):
-//     0xF1 0xE7          → enable binary mode, device responds 0xF1 0xE7
-//     0xF1 0x01          → get device info, device responds with version string
-//     0xF1 0x07 [speed4] → set CAN bus speed (ignored — already set)
-//     0xF1 0x09          → enable CAN bus, device responds 0xF1 0x09
-//     0xF1 0x0A          → disable CAN bus, device responds 0xF1 0x0A
-//     0xF1 0x14 [4 bytes] → transmit CAN frame request
+//   Commands SavvyCAN -> device (F1 <cmd> [payload]):
+//     00 send frame       id[4] bus[1] len[1] data[len] 00
+//     01 time sync        -                -> F1 01 ts[4]
+//     04 set dig outputs  2 bytes
+//     05 setup canbus     baud0[4] baud1[4] 00
+//     06 get bus params   -                -> F1 06 en0 baud0[4] en1 baud1[4]
+//     07 get device info  -                -> F1 07 build[2] eeprom ftype autolog swcan
+//     08 set singlewire   1 byte
+//     09 keepalive        -                -> F1 09 DE AD
+//     0A set system type  1 byte
+//     0C get num buses    -                -> F1 0C n
+//     0D get ext buses    -                -> F1 0D 15 x 00 (no SWCAN / LIN)
+//     0E set ext buses    12 bytes + 00
+//     14 send FD frame    id[4] bus[1] len[1] data[len&0x7F] 00  (dropped: no FD)
+//     16 get FD settings  -                (no reply = not FD capable)
 //
-// Port: 23 (standard GVRET/telnet port expected by SavvyCAN)
-// Max clients: 4 simultaneous SavvyCAN connections
-// Frame buffer: up to 32 frames batched per send cycle (every 10ms)
+//   Frame device -> SavvyCAN:
+//     F1 00 ts[4] id[4] (bus<<4 | dlc) data[dlc] 00
+//     id bit 31 set = extended frame. ts = micros(), little-endian.
+//
+// Threading: pushFrame() is called from loop() on core 1 (CANDataManager).
+// update() runs from networkTask on core 0. Frames pass between them through
+// a lock-guarded ring; every socket write happens in update(). begin()/stop()
+// are called from web handlers (async_tcp task), so they only post a request
+// that update() carries out.
 // ============================================================================
 
 #include <Arduino.h>
+#include <WiFi.h>
 #include <WiFiServer.h>
 #include <WiFiClient.h>
+#include <WiFiUdp.h>
 #include "driver/twai.h"
 
 #define GVRET_PORT          23
+#define GVRET_UDP_PORT      17222
 #define GVRET_MAX_CLIENTS   4
-#define GVRET_FLUSH_MS      10      // flush frame buffer every 10ms
-#define GVRET_FRAME_BUF_SZ  512     // bytes — holds ~35 CAN frames
+#define GVRET_RING_SIZE     128     // frames buffered between core 1 and core 0
+#define GVRET_ANNOUNCE_MS   1000
 
-// GVRET command bytes
-#define GVRET_CMD_FRAME         0x00
-#define GVRET_CMD_GET_INFO      0x01  // time sync — echo back with current timestamp
-#define GVRET_CMD_GET_EXT_BUSES 0x06  // get extended bus info (SWCAN/LIN)
-#define GVRET_CMD_GET_DEV_INFO  0x07  // get device info (baud rates, build number)
-#define GVRET_CMD_BUS_ENABLE    0x09  // comm validation — must echo back to go Connected
-#define GVRET_CMD_BUS_DISABLE   0x0A  // bus disable
-#define GVRET_CMD_GET_NUM_BUSES 0x0C  // get number of implemented buses
-#define GVRET_CMD_TRANSMIT      0x14  // transmit a CAN frame
-#define GVRET_CMD_BINARY_MODE   0xE7  // negotiate binary mode
-#define GVRET_FRAME_START       0xF1
+// Allow SavvyCAN to transmit frames onto the vehicle CAN bus. When false the
+// bus is reported as listen-only and frames sent from SavvyCAN are dropped.
+#ifndef GVRET_ALLOW_TX
+#define GVRET_ALLOW_TX      true
+#endif
 
 class GVRETServer {
 public:
@@ -60,38 +68,72 @@ public:
         return inst;
     }
 
+    // Safe from any task: posts a start/stop request handled by update().
     void begin();
     void stop();
 
-    // Call from main loop every iteration — accepts new clients,
-    // processes incoming commands, flushes frame buffer
+    // Call from networkTask every iteration — starts/stops the server,
+    // accepts clients, parses commands, announces, sends queued frames.
     void update();
 
-    // Push a received CAN frame to all connected SavvyCAN clients
+    // Queue a received CAN frame for all connected SavvyCAN clients.
+    // Safe from any task; never touches a socket.
     void pushFrame(uint32_t id, bool extended, const uint8_t* data, uint8_t dlc);
 
     bool hasClients() const { return _clientCount > 0; }
-    bool isRunning() const { return _running; }
+    bool isRunning()  const { return _wantRunning; }
 
 private:
-    GVRETServer() : _server(GVRET_PORT), _clientCount(0), _lastFlush(0), _bufLen(0), _running(false) {}
+    GVRETServer() : _server(GVRET_PORT) {}
     GVRETServer(const GVRETServer&) = delete;
     GVRETServer& operator=(const GVRETServer&) = delete;
 
-    WiFiServer      _server;
-    WiFiClient      _clients[GVRET_MAX_CLIENTS];
-    int             _clientCount;
-    uint32_t        _lastFlush;
-    bool            _running;
+    // Per-client inbound parser
+    enum RxState : uint8_t { RX_IDLE, RX_CMD, RX_SKIP, RX_FRAME };
+    struct Parser {
+        RxState  state = RX_IDLE;
+        uint8_t  cmd   = 0;       // 0x00 classic or 0x14 FD while in RX_FRAME
+        int      step  = 0;
+        int      skip  = 0;
+        uint32_t id    = 0;
+        uint8_t  bus   = 0;
+        uint8_t  len   = 0;
+        uint8_t  data[8] = {};
+    };
 
-    // Outgoing frame buffer — batched for efficiency
-    uint8_t         _frameBuf[GVRET_FRAME_BUF_SZ];
-    int             _bufLen;
+    struct QFrame {
+        uint32_t id;
+        uint32_t ts;
+        uint8_t  data[8];
+        uint8_t  dlc;
+        uint8_t  ext;
+    };
 
+    WiFiServer       _server;
+    WiFiUDP          _udp;
+    WiFiClient       _clients[GVRET_MAX_CLIENTS];
+    Parser           _parsers[GVRET_MAX_CLIENTS];
+    bool             _slotUsed[GVRET_MAX_CLIENTS] = {};
+
+    volatile bool    _wantRunning = false;
+    bool             _running     = false;
+    volatile int     _clientCount = 0;
+    uint32_t         _lastAnnounce = 0;
+
+    QFrame           _ring[GVRET_RING_SIZE];
+    volatile int     _head = 0;
+    volatile int     _tail = 0;
+    volatile uint32_t _dropped = 0;
+    portMUX_TYPE     _mux = portMUX_INITIALIZER_UNLOCKED;
+
+    void _start();
+    void _stop();
     void _acceptClients();
-    void _processClientInput(int idx);
-    void _handleCommand(int clientIdx, uint8_t cmd, const uint8_t* payload, int payloadLen);
-    void _flushFrameBuffer();
-    void _sendResponse(int clientIdx, uint8_t cmd, const uint8_t* data, int len);
-    void _appendFrame(uint32_t id, bool extended, const uint8_t* data, uint8_t dlc);
+    void _announce();
+    void _handleByte(int idx, uint8_t b);
+    void _dispatch(int idx, uint8_t cmd);
+    void _frameByte(int idx, uint8_t b);
+    void _transmit(const Parser& p);
+    void _reply(int idx, const uint8_t* buf, size_t len);
+    void _drainRing();
 };

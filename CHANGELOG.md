@@ -2,6 +2,22 @@
 
 ---
 
+## Unreleased
+
+### Fixes
+
+**GVRET / SavvyCAN bridge rewritten against SavvyCAN's source**
+- Sending frames from SavvyCAN now works: frames arrive as `F1 00 id bus len data 00` (the old code waited for a `0x14` command SavvyCAN never sends)
+- Correct replies for bus params (`0x06`), device info (`0x07`), extended buses (`0x0D`) and keepalive (`0x09`); SavvyCAN now shows CAN0 enabled at 500 kbps instead of disabled at 0
+- Payloads of setup commands (`0x05`, `0x08`, `0x0A`, `0x0E`) are consumed so the parser no longer loses sync
+- Removed `flush()` after time sync, which discarded the rest of SavvyCAN's connect burst
+- Fixed a race between `pushFrame()` (core 1) and the socket writes (core 0): frames now go through a lock-guarded ring and all socket writes happen on the network task
+- Start/stop from the web UI no longer touches sockets from the web server task
+- UDP announce on port 17222: the Dial appears in SavvyCAN's connection list without typing the IP
+- `GVRET_ALLOW_TX` (default `true`) can be set to `false` to make the bridge listen-only
+
+---
+
 ## v2.5.0 — 2026-05-16
 
 ### New Features
